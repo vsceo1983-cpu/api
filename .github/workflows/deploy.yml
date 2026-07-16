@@ -1,0 +1,117 @@
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: ["CI - Build & Test"]
+    types: [completed]
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "部署环境"
+        type: choice
+        options:
+          - production
+          - staging
+        default: production
+      tag:
+        description: "要部署的 Docker 镜像 Tag（默认 latest）"
+        type: string
+        default: "latest"
+
+env:
+  REGISTRY: docker.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment || 'production' }}
+    # 仅当 CI 通过或手动触发时运行
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment || 'production' }}
+      url: ${{ vars.DEPLOY_URL || 'https://your-domain.com' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "TAG=${{ inputs.tag }}" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event_name }}" = "workflow_run" ]; then
+            echo "TAG=latest" >> $GITHUB_OUTPUT
+          else
+            echo "TAG=${{ github.sha }}" >> $GITHUB_OUTPUT
+          fi
+
+      # ==================== 方式一：SSH 远程部署 ====================
+      - name: Deploy via SSH
+        if: ${{ vars.DEPLOY_HOST != '' }}
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ vars.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ vars.DEPLOY_PORT || '22' }}
+          script: |
+            set -e
+            TAG="${{ steps.tag.outputs.TAG }}"
+            WORK_DIR="${{ vars.DEPLOY_PATH || '/opt/fastapiadmin' }}"
+
+            cd "$WORK_DIR" || exit 1
+
+            # 拉取最新 docker-compose 配置
+            git pull origin master 2>/dev/null || echo "非 git 目录，跳过 pull"
+
+            # 设置环境变量并启动服务
+            export BACKEND_TAG="${TAG}"
+            export FRONTEND_TAG="${TAG}"
+
+            docker compose \
+              --env-file docker/.env \
+              -f docker/docker-compose-example.yaml \
+              pull
+
+            docker compose \
+              --env-file docker/.env \
+              -f docker/docker-compose-example.yaml \
+              up -d --force-recreate
+
+            # 等待健康检查
+            sleep 15
+            docker compose -f docker/docker-compose-example.yaml ps
+
+            # 清理旧镜像
+            docker image prune -f
+
+      # ==================== 方式二：通过 Webhook 触发（兼容各类部署平台） ====================
+      - name: Trigger deploy webhook
+        if: ${{ vars.DEPLOY_WEBHOOK_URL != '' }}
+        run: |
+          curl -X POST "${{ vars.DEPLOY_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${{ secrets.DEPLOY_WEBHOOK_TOKEN }}" \
+            -d '{
+              "tag": "${{ steps.tag.outputs.TAG }}",
+              "environment": "${{ inputs.environment || 'production' }}",
+              "commit": "${{ github.sha }}"
+            }'
+
+      # ==================== 部署结果通知 ====================
+      - name: Notify deployment result
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          if [ "$STATUS" = "success" ]; then
+            echo "🎉 部署成功！"
+            echo "环境: ${{ inputs.environment || 'production' }}"
+            echo "Tag: ${{ steps.tag.outputs.TAG }}"
+          else
+            echo "❌ 部署失败！请检查日志。"
+            echo "环境: ${{ inputs.environment || 'production' }}"
+            echo "Tag: ${{ steps.tag.outputs.TAG }}"
+          fi
